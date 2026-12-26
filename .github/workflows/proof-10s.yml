@@ -1,0 +1,93 @@
+name: segmentzero-proof-10s
+on:
+  push:
+    paths:
+      - 'proof-10s-github-bundle.zip'
+      - '.github/workflows/proof-10s.yml'
+  workflow_dispatch:
+
+jobs:
+  pipeline-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle
+        run: unzip -o proof-10s-github-bundle.zip && ls github-bundle
+      - name: Pipeline stages (validate, captions, chunk plan)
+        run: |
+          python3 github-bundle/pipeline/validate.py github-bundle/pipeline/example-episode.json
+          python3 github-bundle/pipeline/caption-chunker.py github-bundle/pipeline/words.json --fps 60 > captions.json
+          head -30 captions.json
+          python3 github-bundle/pipeline/chunk-plan.py --duration 10 --fps 60 --chunk-seconds 5
+
+  render-chunk:
+    needs: pipeline-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle
+        run: unzip -o proof-10s-github-bundle.zip && ls github-bundle
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - name: Render chunk frames (1080x1920, 60fps)
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          START=$(( ${{ matrix.chunk }} * 300 ))
+          END=$(( START + 300 ))
+          echo "chunk ${{ matrix.chunk }} frames $START-$END chrome=$CHROME_PATH"
+          node github-bundle/proof/render.mjs $START $END
+          ls github-bundle/proof/frames | wc -l
+      - name: Encode chunk
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          START=$(( ${{ matrix.chunk }} * 300 ))
+          ffmpeg -y -framerate 60 -start_number $START -i github-bundle/proof/frames/f%04d.jpg \
+            -frames:v 300 -c:v libx264 -crf 16 -preset medium -pix_fmt yuv420p \
+            chunk_${{ matrix.chunk }}.mp4
+          ffprobe -v error -show_entries format=duration,size -of default=noprint_wrappers=1 chunk_${{ matrix.chunk }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-chunk-${{ matrix.chunk }}
+          path: chunk_${{ matrix.chunk }}.mp4
+          retention-days: 7
+
+  merge:
+    needs: render-chunk
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: proof-chunk-*
+          merge-multiple: true
+      - name: Merge chunks + silent audio, verify, stills
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          printf "file 'chunk_0.mp4'\nfile 'chunk_1.mp4'\n" > list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt \
+            -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest \
+            segmentzero-proof-10s.mp4
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height,r_frame_rate,nb_frames,codec_name \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 \
+            segmentzero-proof-10s.mp4
+          for t in 1 4 7 9; do ffmpeg -y -v error -ss $t -i segmentzero-proof-10s.mp4 -frames:v 1 still-$t.jpg; done
+          ls -lh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segmentzero-proof-10s
+          path: |
+            segmentzero-proof-10s.mp4
+            still-*.jpg
+          retention-days: 7
