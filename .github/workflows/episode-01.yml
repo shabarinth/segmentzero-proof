@@ -1,0 +1,306 @@
+# SegmentZero-mirror VAULT episode — full render (1080x1920, 60fps, 90-110s).
+# Place at .github/workflows/episode-01.yml in shabarinth/segmentzero-proof,
+# with episode-01-github-bundle.zip committed at the repo root.
+# Bundle layout after unzip (see make-bundle.sh) replicates the workspace
+# tree, because vault.html imports ../../custom-skills/coded-shorts-engine/
+# engine/*.js and render-episode.mjs serves the root two levels above the html:
+#   github-bundle-episode/segmentzero-mirror-pipeline/episode-01/
+#       {vault.html,render-episode.mjs,config.json,voice.mp3,soundtrack.wav
+#        [,words.json,script.json]}
+#   github-bundle-episode/custom-skills/coded-shorts-engine/engine/ (incl. vendor/)
+# Chunks: 300 frames each (~5s, ~22min at proof speed 4.35s/frame), count
+# computed from config totalFrames in the checks job and fed to the matrix
+# via fromJSON: 5400 frames -> 18 chunks, 6600 -> 22 chunks, all parallel.
+name: segmentzero-vault-01
+on:
+  push:
+    paths:
+      - 'episode-01-github-bundle.zip'
+      - '.github/workflows/episode-01.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: segmentzero-vault-01-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BUNDLE_ZIP: episode-01-github-bundle.zip
+  BUNDLE_DIR: github-bundle-episode
+  EP_DIR: github-bundle-episode/segmentzero-mirror-pipeline/episode-01
+  CHUNK_FRAMES: '300'
+  # Soundtrack bed level before sidechain ducking under voice (1.0 = as-is).
+  BED_VOLUME: '0.6'
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      chunk_count: ${{ steps.plan.outputs.chunk_count }}
+      total_frames: ${{ steps.plan.outputs.total_frames }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle
+        run: unzip -o "$BUNDLE_ZIP" && find "$BUNDLE_DIR" -maxdepth 4 -type d | sort && ls -lh "$EP_DIR"
+      - name: Validate config + bundle, plan chunk matrix
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, math, os, sys
+          ep, b = os.environ['EP_DIR'], os.environ['BUNDLE_DIR']
+          for f in ['vault.html', 'render-episode.mjs', 'config.json',
+                    'voice.mp3', 'soundtrack.wav']:
+              p = os.path.join(ep, f)
+              if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                  sys.exit(f'FAIL: missing/empty bundle file {p}')
+          eng = os.path.join(b, 'custom-skills/coded-shorts-engine/engine/vendor/three.module.js')
+          if not os.path.isfile(eng):
+              sys.exit(f'FAIL: missing engine vendor file {eng}')
+          cfg = json.load(open(os.path.join(ep, 'config.json')))
+          for k in ['totalFrames', 'fps', 'width', 'height', 'durationSec']:
+              if k not in cfg:
+                  sys.exit(f'FAIL: config.json missing key {k}')
+          assert cfg['fps'] == 60, cfg['fps']
+          assert (cfg['width'], cfg['height']) == (1080, 1920), (cfg['width'], cfg['height'])
+          total, dur = int(cfg['totalFrames']), float(cfg['durationSec'])
+          assert abs(total - dur * 60) <= 60, f'totalFrames {total} vs durationSec {dur} mismatch'
+          if not (5400 <= total <= 6600):
+              print(f'WARN: totalFrames={total} ({dur}s) outside vault spec 5400-6600 (90-110s)')
+          if 'words' in cfg:
+              assert isinstance(cfg['words'], list), 'config.words not a list'
+              print(f"config words: {len(cfg['words'])}")
+          size = int(os.environ['CHUNK_FRAMES'])
+          n = math.ceil(total / size)
+          print(f'OK config: totalFrames={total} durationSec={dur} fps=60 1080x1920')
+          print(f'chunk plan: {n} chunks x {size} frames (last {total - (n - 1) * size})')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"matrix={json.dumps(list(range(n)))}\n")
+              f.write(f"chunk_count={n}\n")
+              f.write(f"total_frames={total}\n")
+          PY
+      - name: Probe voice.mp3 + soundtrack.wav
+        run: |
+          command -v ffprobe >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          for f in voice.mp3 soundtrack.wav; do
+            echo "== $f"
+            ffprobe -v error -show_entries stream=codec_name,sample_rate,channels \
+              -show_entries format=duration,size -of default=noprint_wrappers=1 "$EP_DIR/$f"
+          done
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          ep = os.environ['EP_DIR']
+          cfg = json.load(open(os.path.join(ep, 'config.json')))
+          dur = float(cfg['durationSec'])
+          for f in ['voice.mp3', 'soundtrack.wav']:
+              out = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
+                  'format=duration', '-of', 'json', os.path.join(ep, f)])
+              d = float(json.loads(out)['format']['duration'])
+              print(f'{f}={d:.2f}s episode={dur:.2f}s diff={d - dur:+.2f}s (merge pads/trims)')
+              if d <= 0:
+                  sys.exit(f'FAIL: {f} has no duration')
+              if abs(d - dur) > 2.0:
+                  print(f'WARN: {f} duration differs from episode by >2s')
+          PY
+
+  render-chunk:
+    needs: checks
+    runs-on: ubuntu-latest
+    # 300 frames x 4.35s/frame (proof) = ~22min; 180 leaves huge headroom.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.checks.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle
+        run: unzip -o "$BUNDLE_ZIP" && ls "$EP_DIR"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - name: Plan chunk frame range (300-frame chunks)
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open(os.path.join(os.environ['EP_DIR'], 'config.json')))
+          total, size, i = int(cfg['totalFrames']), int(os.environ['CHUNK_FRAMES']), ${{ matrix.chunk }}
+          start, end = i * size, min((i + 1) * size, total)
+          assert start < end, f'chunk {i}: empty range {start}-{end} of {total}'
+          print(f'chunk {i}: frames {start}-{end} ({end - start} frames, total {total})')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'START={start}\nEND={end}\nFRAME_COUNT={end - start}\n')
+          PY
+      - name: Render chunk frames (1080x1920, 60fps)
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          echo "chunk ${{ matrix.chunk }} frames $START-$END chrome=$CHROME_PATH"
+          mkdir -p frames
+          node "$EP_DIR/render-episode.mjs" \
+            --start "$START" --end "$END" --out frames \
+            --config "$EP_DIR/config.json" \
+            --html "$EP_DIR/vault.html"
+          echo "rendered files: $(ls frames | wc -l) (expected $FRAME_COUNT)"
+          ls frames | head -3; ls frames | tail -3
+      - name: Encode chunk mp4 (H.264 CRF16, 60fps, no audio)
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          # Auto-detect frame filename pattern (fNNNN.jpg; tolerate other
+          # prefixes/padding/extensions) and verify the frame count.
+          python3 - <<'PY' > frame-pattern.env
+          import os, re, sys
+          files = sorted(os.listdir('frames'))
+          start, count = int(os.environ['START']), int(os.environ['FRAME_COUNT'])
+          if len(files) != count:
+              sys.exit(f'FAIL: {len(files)} frame files, expected {count}')
+          m = re.match(r'^(.*?)(\d+)(\.[A-Za-z0-9]+)$', files[0])
+          if not m:
+              sys.exit(f'FAIL: cannot parse frame filename {files[0]}')
+          prefix, num, ext = m.groups()
+          if int(num) != start:
+              sys.exit(f'FAIL: first frame is {files[0]}, expected frame number {start}')
+          print(f'FRAME_PATTERN=frames/{prefix}%0{len(num)}d{ext}')
+          PY
+          cat frame-pattern.env
+          source frame-pattern.env
+          ffmpeg -y -framerate 60 -start_number "$START" -i "$FRAME_PATTERN" \
+            -frames:v "$FRAME_COUNT" -c:v libx264 -crf 16 -preset medium \
+            -pix_fmt yuv420p -r 60 -an "chunk_${{ matrix.chunk }}.mp4"
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height,r_frame_rate,nb_frames,codec_name \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 \
+            "chunk_${{ matrix.chunk }}.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vault01-chunk-${{ matrix.chunk }}
+          path: chunk_${{ matrix.chunk }}.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+  merge:
+    needs: [checks, render-chunk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle (voice + soundtrack + config)
+        run: unzip -o "$BUNDLE_ZIP" && ls "$EP_DIR"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vault01-chunk-*
+          merge-multiple: true
+      - name: Concat, mix voice+soundtrack (ducked), two-pass loudnorm, stills, verify
+        env:
+          CHUNK_COUNT: ${{ needs.checks.outputs.chunk_count }}
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ls -lh chunk_*.mp4
+          : > list.txt
+          for i in $(seq 0 $((CHUNK_COUNT - 1))); do
+            test -s "chunk_$i.mp4" || { echo "FAIL: chunk_$i.mp4 missing"; exit 1; }
+            echo "file 'chunk_$i.mp4'" >> list.txt
+          done
+          ffmpeg -y -f concat -safe 0 -i list.txt -c:v copy -an video-only.mp4
+          DUR=$(python3 -c "import json,os; c=json.load(open(os.path.join(os.environ['EP_DIR'],'config.json'))); print(c['totalFrames']/c['fps'])")
+          echo "episode duration (totalFrames/fps): ${DUR}s, chunks: $CHUNK_COUNT"
+          # --- mix: compressed voice + soundtrack bed sidechain-ducked under voice ---
+          # Voice is quiet/high-crest (Bell voice measured I=-24.13 LUFS,
+          # TP=-3.47); gentle compression lets loudnorm reach -14 without
+          # clipping. Bed at BED_VOLUME, ducked by voice via sidechain.
+          ffmpeg -y -v error -i "$EP_DIR/voice.mp3" -i "$EP_DIR/soundtrack.wav" \
+            -filter_complex "\
+          [0:a]aresample=48000,aformat=channel_layouts=stereo,acompressor=threshold=-20dB:ratio=4:attack=5:release=200:makeup=1,apad,atrim=0:${DUR},asetpts=N/SR/TB,asplit=2[voice][key];\
+          [1:a]aresample=48000,aformat=channel_layouts=stereo,volume=${BED_VOLUME},apad,atrim=0:${DUR},asetpts=N/SR/TB[bed];\
+          [bed][key]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[ducked];\
+          [voice][ducked]amix=inputs=2:duration=first:normalize=0[mix]" \
+            -map "[mix]" -c:a pcm_s16le mix.wav
+          # --- loudnorm pass 1: measure the mix (TP=-1.5 leaves AAC headroom) ---
+          ffmpeg -i mix.wav \
+            -af loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json -f null - 2> loudnorm-pass1.log || true
+          python3 - <<'PY' > loudnorm.env
+          import json, re, sys
+          log = open('loudnorm-pass1.log').read()
+          blocks = re.findall(r'\{[^{}]*"input_i"[^{}]*\}', log, re.S)
+          if not blocks:
+              sys.exit('FAIL: no loudnorm JSON in pass-1 log')
+          m = json.loads(blocks[-1])
+          print('MEASURED=' + ':'.join([
+              f"measured_I={m['input_i']}", f"measured_TP={m['input_tp']}",
+              f"measured_LRA={m['input_lra']}", f"measured_thresh={m['input_thresh']}",
+              f"offset={m['target_offset']}"]))
+          print(f"# mix pass1: I={m['input_i']} TP={m['input_tp']} LRA={m['input_lra']}", file=sys.stderr)
+          PY
+          cat loudnorm.env; source loudnorm.env
+          # --- pass 2: apply measured loudnorm, mux with video ---
+          AF="loudnorm=I=-14:TP=-1.5:LRA=11:${MEASURED}:linear=true,aresample=48000,apad,atrim=0:${DUR},asetpts=N/SR/TB"
+          if ! ffmpeg -y -i video-only.mp4 -i mix.wav \
+              -map 0:v -map 1:a -c:v copy -af "$AF" \
+              -c:a aac -b:a 192k -ar 48000 -movflags +faststart \
+              segmentzero-vault-01.mp4; then
+            echo "WARN: two-pass loudnorm failed, falling back to single-pass"
+            AF="loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,apad,atrim=0:${DUR},asetpts=N/SR/TB"
+            ffmpeg -y -i video-only.mp4 -i mix.wav \
+              -map 0:v -map 1:a -c:v copy -af "$AF" \
+              -c:a aac -b:a 192k -ar 48000 -movflags +faststart \
+              segmentzero-vault-01.mp4
+          fi
+          # --- verify final file ---
+          ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 \
+            segmentzero-vault-01.mp4
+          python3 - <<'PY'
+          import json, os, subprocess
+          cfg = json.load(open(os.path.join(os.environ['EP_DIR'], 'config.json')))
+          p = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+              '-show_format', '-of', 'json', 'segmentzero-vault-01.mp4']))
+          v = [s for s in p['streams'] if s['codec_type'] == 'video'][0]
+          a = [s for s in p['streams'] if s['codec_type'] == 'audio'][0]
+          dur = float(p['format']['duration'])
+          expect = cfg['totalFrames'] / cfg['fps']
+          assert (v['width'], v['height']) == (1080, 1920), v
+          assert v['r_frame_rate'] == '60/1', v['r_frame_rate']
+          assert a['codec_name'] == 'aac' and a['sample_rate'] == '48000', a
+          assert abs(dur - expect) <= 0.5, f'duration {dur} vs expected {expect}'
+          print(f'OK final: 1080x1920 60fps AAC48k duration={dur:.2f}s (expected {expect:.2f}s)')
+          PY
+          # --- final loudness stats (target ~-14 LUFS, TP <= -1 dBTP) ---
+          ffmpeg -i segmentzero-vault-01.mp4 -vn \
+            -af loudnorm=I=-14:TP=-1:LRA=11:print_format=json -f null - 2> loudnorm-final.log || true
+          python3 - <<'PY'
+          import json, re
+          blocks = re.findall(r'\{[^{}]*"input_i"[^{}]*\}', open('loudnorm-final.log').read(), re.S)
+          if blocks:
+              m = json.loads(blocks[-1])
+              print(f"FINAL LOUDNESS: integrated={m['input_i']} LUFS true_peak={m['input_tp']} dBTP LRA={m['input_lra']}")
+          else:
+              print('WARN: could not parse final loudnorm stats')
+          PY
+          # --- stills every ~12s + cover (final reveal at 92% of duration) ---
+          python3 - <<'PY' > stills.txt
+          import json, os
+          cfg = json.load(open(os.path.join(os.environ['EP_DIR'], 'config.json')))
+          dur = cfg['totalFrames'] / cfg['fps']
+          t = 1.0
+          while t < dur - 1:
+              print(f'still-{int(t):03d}s.jpg {t:.2f}')
+              t += 12
+          print(f'cover.jpg {dur * 0.92:.2f}')
+          PY
+          cat stills.txt
+          while read -r name at; do
+            ffmpeg -y -v error -ss "$at" -i segmentzero-vault-01.mp4 -frames:v 1 "$name"
+          done < stills.txt
+          ls -lh segmentzero-vault-01.mp4 still-*.jpg cover.jpg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segmentzero-vault-01
+          path: |
+            segmentzero-vault-01.mp4
+            still-*.jpg
+            cover.jpg
+          retention-days: 7
+          if-no-files-found: error
